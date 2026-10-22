@@ -68,7 +68,7 @@ struct JanusImpl : ViaductAPI
         pack_logic();
         pack_constants();
         for (auto &cell : ctx->cells)
-            if (!cell.second->type.in(id_LogicCell, id_Gpio))
+            if (!cell.second->type.in(id_LogicCell, id_Gpio, id_HostIn, id_HostOut))
                 log_error("janus: cell '%s' of type '%s' has no Janus bel\n", ctx->nameOf(cell.second.get()),
                           cell.second->type.c_str(ctx));
     }
@@ -79,8 +79,6 @@ struct JanusImpl : ViaductAPI
     IdString id_ibuf, id_obuf;
     // JANUS_LUT3 inputs and the LogicCell inputs they become.
     std::vector<IdString> id_lut_in, id_lc_in;
-    // In arch order, which is the Fabric's pad numbering.
-    std::vector<std::string> gpio_bels;
     CellInfo *const_cells[2] = {nullptr, nullptr};
     int width = 0, height = 0;
     dict<std::string, WireId> wires;
@@ -133,49 +131,78 @@ struct JanusImpl : ViaductAPI
         erase(drv);
     }
 
-    // nextpnr's top-port buffers become Gpios: `in` from the pad, `out` and `oe` towards it.
+    // nextpnr's top-port buffers become pins of the bels the `pins` file binds them to, one `<port bit> <bel> <pin>`
+    // per line. Every port must be bound but unused inputs, which are dropped (the clock of a core without registers).
     void pack_io()
     {
-        std::vector<CellInfo *> bufs;
-        for (IdString type : {id_ibuf, id_obuf})
-            for (CellInfo *ci : cells_of(type))
-                bufs.push_back(ci);
-        for (CellInfo *ci : bufs) {
-            bool input = ci->type == id_ibuf;
-            ci->type = id_Gpio;
-            ci->renamePort(id_O, id_in);
-            ci->renamePort(id_I, id_out);
-            ci->addInput(id_oe);
-            ci->connectPort(id_oe, const_net(!input));
-            place_pad(ci);
+        dict<IdString, std::pair<BelId, IdString>> pins = read_pins();
+        dict<BelId, CellInfo *> cells;
+        std::vector<CellInfo *> bufs = cells_of(id_ibuf);
+        for (CellInfo *ci : cells_of(id_obuf))
+            bufs.push_back(ci);
+        for (CellInfo *buf : bufs) {
+            auto it = pins.find(buf->name);
+            NetInfo *o = buf->getPort(id_O);
+            if (it == pins.end() && buf->type == id_ibuf && (!o || o->users.empty())) {
+                buf->disconnectPort(id_O);
+                erase(buf);
+                continue;
+            }
+            if (it == pins.end())
+                log_error("janus: port '%s' is not bound to a pin\n", ctx->nameOf(buf));
+            auto [bel, pin] = it->second;
+            pins.erase(it);
+            bool input = buf->type == id_ibuf;
+            if (ctx->getBelPinType(bel, pin) != (input ? PORT_OUT : PORT_IN))
+                log_error("janus: %s '%s' is bound to %s pin '%s', which goes the other way\n",
+                          input ? "input" : "output", ctx->nameOf(buf), ctx->nameOfBel(bel), pin.c_str(ctx));
+            CellInfo *&cell = cells[bel];
+            if (!cell) {
+                cell = ctx->createCell(ctx->idf("$janus$%s", ctx->nameOfBel(bel)), ctx->getBelType(bel));
+                cell->attrs[id_BEL] = ctx->getBelName(bel).str(ctx);
+            }
+            if (cell->ports.count(pin))
+                log_error("janus: '%s' is bound to %s pin '%s', which is already bound\n", ctx->nameOf(buf),
+                          ctx->nameOfBel(bel), pin.c_str(ctx));
+            if (input) {
+                cell->addOutput(pin);
+                buf->movePortTo(id_O, cell, pin);
+            } else {
+                cell->addInput(pin);
+                buf->movePortTo(id_I, cell, pin);
+            }
+            erase(buf);
+        }
+        for (auto &[port, bp] : pins)
+            log_error("janus: the pins file binds '%s', which is not a top-level port\n", port.c_str(ctx));
+        // A pad that never drives ignores `out`, so it needs no constant LogicCell or route.
+        for (auto &[bel, cell] : cells) {
+            NetInfo *oe = cell->type == id_Gpio ? cell->getPort(id_oe) : nullptr;
+            if (oe && oe->driver.cell && oe->driver.cell->type == id_GND)
+                cell->disconnectPort(id_out);
         }
     }
 
-    // `(* PAD = n *)` on a top port puts it on logical pad n, and bit i of a bus on pad n + i.
-    void place_pad(CellInfo *ci)
+    dict<IdString, std::pair<BelId, IdString>> read_pins()
     {
-        if (!ci->attrs.count(id_PAD))
-            return;
-        int n = int_or_default(ci->attrs, id_PAD);
-        std::string port = ci->name.str(ctx);
-        if (port.back() == ']')
-            n += std::stoi(port.substr(port.rfind('[') + 1));
-        if (n < 0 || n >= int(gpio_bels.size()))
-            log_error("janus: port '%s' is on pad %d, the fabric has %d\n", port.c_str(), n, int(gpio_bels.size()));
-        ci->attrs[id_BEL] = gpio_bels.at(n);
-    }
-
-    // A net driven by a VCC/GND cell, which pack_constants resolves.
-    NetInfo *const_net(bool v)
-    {
-        IdString n = ctx->id(v ? "$janus$vcc" : "$janus$gnd");
-        if (ctx->nets.count(n))
-            return ctx->nets.at(n).get();
-        NetInfo *net = ctx->createNet(n);
-        CellInfo *drv = ctx->createCell(ctx->id(v ? "$janus$vcc_drv" : "$janus$gnd_drv"), v ? id_VCC : id_GND);
-        drv->addOutput(id_Y);
-        drv->connectPort(id_Y, net);
-        return net;
+        dict<IdString, std::pair<BelId, IdString>> pins;
+        if (!args.count("pins"))
+            return pins;
+        std::ifstream in(args.at("pins"));
+        if (!in)
+            log_error("janus: cannot open %s\n", args.at("pins").c_str());
+        std::string port, bel, pin;
+        while (in >> port >> bel >> pin) {
+            auto b = bels.find(bel);
+            if (b == bels.end())
+                log_error("janus: the pins file binds '%s' to the unknown bel '%s'\n", port.c_str(), bel.c_str());
+            auto bel_pins = ctx->getBelPins(b->second);
+            if (std::find(bel_pins.begin(), bel_pins.end(), ctx->id(pin)) == bel_pins.end())
+                log_error("janus: the pins file binds '%s' to '%s', which has no pin '%s'\n", port.c_str(),
+                          bel.c_str(), pin.c_str());
+            pins[ctx->id(port)] = {b->second, ctx->id(pin)};
+        }
+        return pins;
     }
 
     // A LogicCell is a LUT, its output registered (OUTQ) or not. A flip-flop takes the LUT that feeds only it, or
@@ -325,8 +352,6 @@ struct JanusImpl : ViaductAPI
                 int x, y, z;
                 ss >> n >> type >> x >> y >> z;
                 bels[n] = ctx->addBel(name(n), ctx->id(type), Loc(x, y, z), false, false);
-                if (type == "Gpio")
-                    gpio_bels.push_back(n);
             } else if (kind == "P") {
                 std::string bel, pin, dir, w;
                 ss >> bel >> pin >> dir >> w;
