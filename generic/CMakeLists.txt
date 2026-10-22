@@ -29,6 +29,8 @@ set(SOURCES
     viaduct/fabulous/validity_check.h
     viaduct/fabulous/pcf.cc
     viaduct/fabulous/pcf.h
+    viaduct/janus/constids.inc
+    viaduct/janus/janus.cc
 )
 
 add_nextpnr_architecture(${family}
