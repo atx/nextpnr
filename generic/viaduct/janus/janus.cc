@@ -230,11 +230,16 @@ struct JanusImpl : ViaductAPI
         }
         for (auto &[port, bp] : pins)
             log_error("janus: the pins file binds '%s', which is not a top-level port\n", port.c_str(ctx));
-        // A pad that never drives ignores `out`, so it needs no constant LogicCell or route.
+        // A pad ignores `out[k]` while `oe[k]` is low, so with `oe[k]` tied low it needs no constant LogicCell or
+        // route.
         for (auto &[bel, cell] : cells) {
-            NetInfo *oe = cell->type == id_Gpio ? cell->getPort(id_oe) : nullptr;
-            if (oe && oe->driver.cell && oe->driver.cell->type == id_GND)
-                cell->disconnectPort(id_out);
+            if (cell->type != id_Gpio)
+                continue;
+            for (int k = 0; cell->ports.count(ctx->idf("oe[%d]", k)); k++) {
+                NetInfo *oe = cell->getPort(ctx->idf("oe[%d]", k));
+                if (oe && oe->driver.cell && oe->driver.cell->type == id_GND)
+                    cell->disconnectPort(ctx->idf("out[%d]", k));
+            }
         }
     }
 
