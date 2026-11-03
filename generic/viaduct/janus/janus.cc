@@ -63,12 +63,13 @@ struct JanusImpl : ViaductAPI
 
     void pack() override
     {
+        pack_hard();
         pack_clock();
         pack_io();
         pack_logic();
         pack_constants();
         for (auto &cell : ctx->cells)
-            if (!cell.second->type.in(id_LogicCell, id_Gpio, id_HostIn, id_HostOut))
+            if (!bel_pins.count(cell.second->type))
                 log_error("janus: cell '%s' of type '%s' has no Janus bel\n", ctx->nameOf(cell.second.get()),
                           cell.second->type.c_str(ctx));
     }
@@ -87,6 +88,10 @@ struct JanusImpl : ViaductAPI
     dict<WireId, bool> const_wires;
     // Per bel type and input pin, the constants its mux offers.
     dict<std::pair<IdString, IdString>, std::set<bool>> pin_consts;
+    // The pins of every bel type.
+    dict<IdString, pool<IdString>> bel_pins;
+    // The hard block cells, clocked like the flip-flops.
+    std::vector<CellInfo *> hard_cells;
 
     std::vector<CellInfo *> cells_of(IdString type)
     {
@@ -103,16 +108,63 @@ struct JanusImpl : ViaductAPI
         ctx->cells.erase(n);
     }
 
-    // The fabric clock is implicit: the one net clocking every flip-flop must be a top input, which is dropped.
+    // A core's hard block is a `JANUS_<type>` cell of a bel type, its pins named as the bel's. Its other inputs but
+    // the clock are settings the bitstream fixes: each must be constant and becomes a param named after its port.
+    void pack_hard()
+    {
+        for (auto &cell : ctx->cells) {
+            CellInfo *ci = cell.second.get();
+            const std::string &type = ci->type.str(ctx);
+            if (type.rfind("JANUS_", 0) != 0)
+                continue;
+            auto pins = bel_pins.find(ctx->id(type.substr(6)));
+            if (pins == bel_pins.end())
+                continue;
+            ci->type = pins->first;
+            hard_cells.push_back(ci);
+            dict<IdString, std::pair<uint64_t, int>> settings;
+            std::vector<IdString> ports;
+            for (auto &port : ci->ports)
+                if (port.first != id_clock && !pins->second.count(port.first))
+                    ports.push_back(port.first);
+            for (IdString port : ports) {
+                const std::string &n = port.str(ctx);
+                NetInfo *net = ci->getPort(port);
+                CellInfo *drv = net ? net->driver.cell : nullptr;
+                if (ci->ports.at(port).type != PORT_IN || !drv || !drv->type.in(id_VCC, id_GND))
+                    log_error("janus: '%s' sets %s from a signal, settings must be constants\n", ctx->nameOf(ci),
+                              n.c_str());
+                // A multi-bit port arrives as `<name>[<bit>]`.
+                size_t open = n.find('[');
+                int bit = open == std::string::npos ? 0 : std::stoi(n.substr(open + 1));
+                auto &[value, width] = settings[ctx->id(n.substr(0, open))];
+                if (drv->type == id_VCC)
+                    value |= uint64_t(1) << bit;
+                width = std::max(width, bit + 1);
+                ci->disconnectPort(port);
+                ci->ports.erase(port);
+            }
+            for (auto &[name, s] : settings)
+                ci->params[name] = Property(int64_t(s.first), s.second);
+        }
+    }
+
+    // The fabric clock is implicit: the one net clocking every flip-flop and hard block must be a top input, which
+    // is dropped.
     void pack_clock()
     {
+        std::vector<PortRef> clocked;
+        for (CellInfo *ff : cells_of(id_JANUS_DFFE))
+            clocked.push_back(PortRef{ff, id_C});
+        for (CellInfo *hb : hard_cells)
+            clocked.push_back(PortRef{hb, id_clock});
         NetInfo *clk = nullptr;
-        for (CellInfo *ff : cells_of(id_JANUS_DFFE)) {
-            NetInfo *c = ff->getPort(id_C);
+        for (auto &ref : clocked) {
+            NetInfo *c = ref.cell->getPort(ref.port);
             if (!c)
-                log_error("janus: flip-flop '%s' has no clock\n", ctx->nameOf(ff));
+                log_error("janus: '%s' has no clock\n", ctx->nameOf(ref.cell));
             if (clk && c != clk)
-                log_error("janus: flip-flops on clocks '%s' and '%s', the fabric has one\n", ctx->nameOf(clk),
+                log_error("janus: cells on clocks '%s' and '%s', the fabric has one\n", ctx->nameOf(clk),
                           ctx->nameOf(c));
             clk = c;
         }
@@ -122,11 +174,14 @@ struct JanusImpl : ViaductAPI
         if (!drv || drv->type != id_ibuf)
             log_error("janus: clock '%s' is not a top-level input\n", ctx->nameOf(clk));
         for (auto &usr : clk->users)
-            if (usr.cell->type != id_JANUS_DFFE || usr.port != id_C)
+            if (std::none_of(clocked.begin(), clocked.end(),
+                             [&](const PortRef &r) { return r.cell == usr.cell && r.port == usr.port; }))
                 log_error("janus: clock '%s' also drives %s.%s\n", ctx->nameOf(clk), ctx->nameOf(usr.cell),
                           usr.port.c_str(ctx));
-        for (CellInfo *ff : cells_of(id_JANUS_DFFE))
-            ff->disconnectPort(id_C);
+        for (auto &ref : clocked) {
+            ref.cell->disconnectPort(ref.port);
+            ref.cell->ports.erase(ref.port);
+        }
         drv->disconnectPort(id_O);
         erase(drv);
     }
@@ -355,7 +410,9 @@ struct JanusImpl : ViaductAPI
             } else if (kind == "P") {
                 std::string bel, pin, dir, w;
                 ss >> bel >> pin >> dir >> w;
-                ctx->addBelPin(bels.at(bel), ctx->id(pin), wire(w), dir == "I" ? PORT_IN : PORT_OUT);
+                BelId b = bels.at(bel);
+                ctx->addBelPin(b, ctx->id(pin), wire(w), dir == "I" ? PORT_IN : PORT_OUT);
+                bel_pins[ctx->getBelType(b)].insert(ctx->id(pin));
             } else if (kind == "X") {
                 std::string s, d;
                 ss >> s >> d;
